@@ -21,9 +21,6 @@ A small **local** speech-to-text desktop app for Windows (also runs on macOS and
 ## Install
 
 ```powershell
-cd f:\VoiceTranscript
-python -m venv .venv
-.\.venv\Scripts\activate
 pip install -r requirements.txt
 ```
 
