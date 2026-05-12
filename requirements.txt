@@ -1,0 +1,9 @@
+# Local Whisper + mic + UI
+openai-whisper>=20231117
+sounddevice>=0.4.6
+numpy>=1.24.0
+
+# PyTorch: default pip install is CPU-only on Windows.
+# For NVIDIA GPU, install the CUDA build from https://pytorch.org/get-started/locally/
+# then: pip install openai-whisper sounddevice numpy
+torch>=2.0.0
