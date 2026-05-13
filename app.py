@@ -82,6 +82,9 @@ class WhisperTranscriberApp:
         self._record_error: str | None = None
         self._audio_chunks: list[np.ndarray] = []
         self._recorded_audio: np.ndarray = np.array([], dtype=np.float32)
+        # After each live Whisper pass: how many samples that pass covered, and its text (for stop: transcribe tail only).
+        self._last_live_covered_samples: int = 0
+        self._last_live_interim_text: str = ""
 
         self._input_device_index: int | None = None
         self._input_display_to_index: dict[str, int] = {}
@@ -381,8 +384,10 @@ class WhisperTranscriberApp:
                     language=self._resolve_language(),
                 )
                 interim = (result.get("text") or "").strip()
+                self._last_live_covered_samples = int(audio.shape[0])
+                self._last_live_interim_text = interim
             except Exception:  # noqa: BLE001
-                interim = ""
+                pass
             last_pass = time.monotonic()
 
             if self._record_stop.is_set():
@@ -431,6 +436,8 @@ class WhisperTranscriberApp:
         self._record_error = None
         self._audio_chunks = []
         self._recorded_audio = np.array([], dtype=np.float32)
+        self._last_live_covered_samples = 0
+        self._last_live_interim_text = ""
 
         self.text.mark_set("interim_start", "end-1c")
         self.text.mark_gravity("interim_start", tk.LEFT)
@@ -462,25 +469,87 @@ class WhisperTranscriberApp:
             self._record_thread.join(timeout=10.0)
         if self._live_thread is not None:
             self._live_thread.join(timeout=15.0)
-        self._transcribe_worker(self._recorded_audio)
+        self._finalize_transcription_worker()
 
-    def _transcribe_worker(self, audio: np.ndarray) -> None:
+    def _try_get_transcribe_model(self) -> object | None:
         if not self._model_ready.wait(timeout=600):
             self._ui_error("Timeout", "Whisper model did not finish loading.")
             self._ui_status("Ready.")
-            return
+            return None
 
         if self._load_error:
             self._ui_status("Ready.")
             self.root.after(0, self._state_idle)
-            return
+            return None
 
         with self._model_lock:
             model = self._model
         if model is None:
             self._ui_error("Model missing", "Whisper model is not available.")
             self._ui_status("Ready.")
+            return None
+
+        return model
+
+    @staticmethod
+    def _merge_transcript_parts(prefix: str, tail: str) -> str:
+        a = prefix.strip()
+        b = tail.strip()
+        if not a:
+            return b
+        if not b:
+            return a
+        if a.endswith((" ", "\n")) or b.startswith((" ", "\n")):
+            return f"{a}{b}"
+        return f"{a} {b}"
+
+    def _finalize_transcription_worker(self) -> None:
+        model = self._try_get_transcribe_model()
+        if model is None:
             return
+
+        full = self._recorded_audio
+        min_samples = int(SAMPLE_RATE * 0.3)
+        if full.size < min_samples:
+            self.root.after(0, self._finalize_empty)
+            return
+
+        covered = min(self._last_live_covered_samples, int(full.shape[0]))
+        tail = full[covered:]
+
+        if covered == 0:
+            self._transcribe_worker(full, model=model)
+            return
+
+        prefix_text = self._last_live_interim_text.strip()
+
+        if tail.size < min_samples:
+            self.root.after(0, self._finalize_text, prefix_text)
+            return
+
+        self._ui_status("Transcribing remainder…")
+        use_fp16 = self._device_str == "cuda"
+        try:
+            result = model.transcribe(
+                tail,
+                fp16=use_fp16,
+                verbose=False,
+                language=self._resolve_language(),
+            )
+            tail_text = (result.get("text") or "").strip()
+        except Exception as e:  # noqa: BLE001
+            self._ui_error("Transcription failed", str(e))
+            self._ui_status("Ready.")
+            return
+
+        combined = self._merge_transcript_parts(prefix_text, tail_text)
+        self.root.after(0, self._finalize_text, combined)
+
+    def _transcribe_worker(self, audio: np.ndarray, model: object | None = None) -> None:
+        if model is None:
+            model = self._try_get_transcribe_model()
+            if model is None:
+                return
 
         if audio.size < SAMPLE_RATE * 0.3:
             self.root.after(0, self._finalize_empty)
